@@ -124,25 +124,25 @@ def _downsample_waveform_envelope(
         return [], [], []
     points = int(points)
     if y.size <= points:
-        out = np.pad(y, (0, points - y.size), mode="constant").astype(np.float32)
-        out = np.clip(out, -1.0, 1.0)
+        # 采样点比目标点数还少时，用等间隔重采样铺满整个时间轴，
+        # 不能补零（否则波形只占左侧一小段，和实际播放进度对不上）。
+        idx = np.linspace(0, y.size - 1, points).round().astype(np.int64)
+        out = np.clip(y[idx], -1.0, 1.0).astype(np.float32)
         return out.tolist(), out.tolist(), out.tolist()
 
-    win = int(np.ceil(y.size / points))
-    target_size = win * points
-    trimmed = (
-        np.pad(y, (0, target_size - y.size), mode="constant")
-        if target_size > y.size
-        else y[:target_size]
-    )
-    frames = trimmed.reshape(points, win)
-    w_max = np.clip(frames.max(axis=1), -1.0, 1.0).astype(np.float32)
-    w_min = np.clip(frames.min(axis=1), -1.0, 1.0).astype(np.float32)
+    # 按精确的时间等分边界分桶，保证每个桶严格对应 [i/points, (i+1)/points]
+    # 的时间段，整段波形完整覆盖音频全长（不因向上取整而拉伸/补零）。
+    edges = np.linspace(0, y.size, points + 1, dtype=np.int64)
+    starts = edges[:-1]
+    w_max = np.clip(np.maximum.reduceat(y, starts), -1.0, 1.0).astype(np.float32)
+    w_min = np.clip(np.minimum.reduceat(y, starts), -1.0, 1.0).astype(np.float32)
     w_mid = np.clip((w_max + w_min) * 0.5, -1.0, 1.0).astype(np.float32)
     return w_mid.tolist(), w_min.tolist(), w_max.tolist()
 
 
-def _stft_magnitude(y: np.ndarray, *, n_fft: int, hop_length: int) -> np.ndarray:
+def _stft_magnitude(
+    y: np.ndarray, *, n_fft: int, hop_length: int, chunk_frames: int = 1024
+) -> np.ndarray:
     # 对很短的音频做 padding，避免直接产出空谱图（前端会全黑）
     if y.size < n_fft:
         pad = n_fft - y.size
@@ -153,15 +153,18 @@ def _stft_magnitude(y: np.ndarray, *, n_fft: int, hop_length: int) -> np.ndarray
     if num_frames <= 0:
         return np.empty((0, 0), dtype=np.float32)
 
-    # frame as [num_frames, n_fft]
-    shape = (num_frames, n_fft)
+    # 分块计算 FFT，避免长音频一次性展开全部帧导致内存过高
+    mag = np.empty((n_fft // 2 + 1, num_frames), dtype=np.float32)
     strides = (y.strides[0] * hop_length, y.strides[0])
-    frames = np.lib.stride_tricks.as_strided(y, shape=shape, strides=strides)
-    frames = frames * window[None, :]
-
-    spec = np.fft.rfft(frames, n=n_fft, axis=1)
-    mag = np.abs(spec).T  # [freq, time]
-    return mag.astype(np.float32)
+    for start in range(0, num_frames, chunk_frames):
+        end = min(num_frames, start + chunk_frames)
+        count = end - start
+        seg = y[start * hop_length : (end - 1) * hop_length + n_fft]
+        frames = np.lib.stride_tricks.as_strided(seg, shape=(count, n_fft), strides=strides)
+        frames = frames * window[None, :]
+        spec = np.fft.rfft(frames, n=n_fft, axis=1)
+        mag[:, start:end] = np.abs(spec).T
+    return mag
 
 
 def _downsample_2d(mat: np.ndarray, *, out_f: int, out_t: int) -> np.ndarray:
@@ -237,7 +240,7 @@ def analyze_audio_file(
     hop_length: int = 512,
     spec_freq_bins: int = 128,
     spec_time_bins: int = 256,
-    max_seconds: float = 60.0,
+    max_seconds: Optional[float] = None,
 ) -> AudioAnalysis:
     """
     读取音频并生成用于前端可视化的"轻量分析结果"：
@@ -245,10 +248,11 @@ def analyze_audio_file(
     - magnitude spectrogram：固定频/时分辨率，归一化到 [0, 1]
 
     说明：
-    - 为了保证数据库中记录的时长是真实完整时长，这里在裁剪到 max_seconds
-      之前先计算整段音频的 duration_s，再用于返回值。
-    - max_seconds 仅影响波形 / 频谱分析的时间跨度，不再影响 duration_s。
-    
+    - 默认分析完整音频（max_seconds=None）：波形 / 频谱的时间轴必须覆盖
+      整段音频，否则前端按完整时长映射播放进度时会出现"波形和声音对不上"。
+    - 如需限制分析时长（例如仅做前 N 秒的对比），可显式传入 max_seconds；
+      此时 duration_s 仍返回完整时长，调用方需自行注意时间轴不一致的问题。
+
     只保证对 wav/flac/ogg 等 libsndfile 支持的格式可用；
     mp3 通过 ffmpeg 兜底解码，确保可用（容器内需安装 ffmpeg）。
     """
@@ -276,8 +280,8 @@ def analyze_audio_file(
         n_fft = int(min(n_fft, max_fft))
         hop_length = int(min(hop_length, max(64, n_fft // 4)))
 
-    if max_seconds and sr > 0:
-        # max_seconds 仅用于控制分析的"可视化窗口"，不影响 duration_s
+    if max_seconds and max_seconds > 0 and sr > 0:
+        # 仅当调用方显式指定时才裁剪分析窗口，不影响 duration_s
         max_samples = int(max_seconds * sr)
         if mono.size > max_samples:
             mono = mono[:max_samples]
